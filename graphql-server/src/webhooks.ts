@@ -74,10 +74,11 @@ export interface WebhookDeliveryRecord {
   eventType: string;
   payload: unknown;
   attempt: number;
-  status: 'delivered' | 'failed' | 'dead_lettered';
+  status: 'pending' | 'delivered' | 'failed' | 'dead_lettered';
   httpStatus: number | null;
   error: string | null;
   deliveredAt: Date;
+  nextAttemptAt: Date | null;
 }
 
 export interface WebhookEvent {
@@ -107,14 +108,17 @@ interface WebhookDeliveryRow {
   event_type: string;
   payload: unknown;
   attempt: number;
-  status: 'delivered' | 'failed' | 'dead_lettered';
+  status: 'pending' | 'delivered' | 'failed' | 'dead_lettered';
   http_status: number | null;
   error: string | null;
   delivered_at: Date;
+  next_attempt_at: Date | null;
 }
 
 export const DEFAULT_MAX_RETRIES = 5;
 export const DEFAULT_RETRY_BASE_MS = 1000;
+export const DEFAULT_RETRY_POLL_MS = 1000;
+export const DEFAULT_RETRY_BATCH_SIZE = 10;
 export const DEAD_LETTER_THRESHOLD = 3;
 
 export type DnsLookupFn = (hostname: string) => Promise<Array<{ address: string; family: number }>>;
@@ -317,6 +321,7 @@ function mapDelivery(row: WebhookDeliveryRow): WebhookDeliveryRecord {
     httpStatus: row.http_status,
     error: row.error,
     deliveredAt: new Date(row.delivered_at),
+    nextAttemptAt: row.next_attempt_at ? new Date(row.next_attempt_at) : null,
   };
 }
 
@@ -394,7 +399,7 @@ export async function listWebhookDeliveries(
   }
   params.push(limit);
   const { rows } = await pool.query<WebhookDeliveryRow>(
-    `SELECT id, webhook_id, api_key_id, event_type, payload, attempt, status, http_status, error, delivered_at
+    `SELECT id, webhook_id, api_key_id, event_type, payload, attempt, status, http_status, error, delivered_at, next_attempt_at
      FROM webhook_deliveries
      WHERE ${conditions.join(' AND ')}
      ORDER BY delivered_at DESC, id DESC
@@ -408,175 +413,284 @@ export async function listWebhookDeliveries(
 
 export interface WebhookDispatchDeps {
   fetchFn?: typeof fetch;
-  sleep?: (ms: number) => Promise<void>;
   maxRetries?: number;
   retryBaseMs?: number;
   lookup?: DnsLookupFn;
   encryptionKey?: string;
 }
 
-async function recordDeliveryAttempt(
-  pool: Pick<Pool, 'query'>,
+export interface WebhookWorkerDeps extends WebhookDispatchDeps {
+  pollIntervalMs?: number;
+  batchSize?: number;
+}
+
+interface DueWebhookDeliveryRow {
+  id: number | string;
+  webhook_id: string;
+  api_key_id: number;
+  event_type: string;
+  payload: unknown;
+  attempt: number;
+  url: string;
+  secret_ciphertext: string;
+  failure_count: number;
+}
+
+type WebhookQueryable = {
+  query: (sql: string, values?: unknown[]) => Promise<{ rows: unknown[] }>;
+};
+
+async function insertPendingDelivery(
+  queryable: WebhookQueryable,
   row: {
     webhookId: string;
     apiKeyId: number;
     eventType: string;
     payload: string;
     attempt: number;
-    status: 'delivered' | 'failed' | 'dead_lettered';
-    httpStatus: number | null;
-    error: string | null;
+    delayMs: number;
   }
 ): Promise<void> {
-  await pool.query(
-    `INSERT INTO webhook_deliveries (webhook_id, api_key_id, event_type, payload, attempt, status, http_status, error)
-     VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8)`,
+  await queryable.query(
+    `INSERT INTO webhook_deliveries
+       (webhook_id, api_key_id, event_type, payload, attempt, status, next_attempt_at)
+     VALUES ($1, $2, $3, $4::jsonb, $5, 'pending',
+             clock_timestamp() + ($6::double precision * INTERVAL '1 millisecond'))`,
     [
       row.webhookId,
       row.apiKeyId,
       row.eventType,
       row.payload,
       row.attempt,
-      row.status,
-      row.httpStatus,
-      row.error,
+      row.delayMs,
     ]
   );
 }
 
-export async function deliverToWebhook(
-  pool: Pick<Pool, 'query'>,
-  row: WebhookRegistrationRow,
-  event: WebhookEvent,
-  deps: WebhookDispatchDeps = {}
-): Promise<'delivered' | 'failed' | 'dead_lettered'> {
+/**
+ * Claim one due pending attempt, hold its row lock for the HTTP call so
+ * another replica's `FOR UPDATE SKIP LOCKED` skips it, and persist the outcome
+ * before releasing it. A crash rolls the transaction back, leaving the row due.
+ */
+async function processNextDueWebhookDelivery(
+  pool: Pool,
+  deps: WebhookDispatchDeps
+): Promise<boolean> {
   const fetchFn = deps.fetchFn ?? fetch;
-  const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const maxRetries = deps.maxRetries ?? DEFAULT_MAX_RETRIES;
   const retryBaseMs = deps.retryBaseMs ?? DEFAULT_RETRY_BASE_MS;
 
-  const payload = JSON.stringify(event);
-
-  // Re-validate DNS before delivery to guard against DNS rebinding to private IPs.
+  const client = await pool.connect();
+  let open = false;
   try {
-    await validateWebhookUrl(row.url, deps.lookup);
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    await recordDeliveryAttempt(pool, {
-      webhookId: row.id,
-      apiKeyId: row.api_key_id,
-      eventType: event.type,
-      payload,
-      attempt: 0,
-      status: 'dead_lettered',
-      httpStatus: null,
-      error: message,
-    });
-    await pool.query(
-      `UPDATE webhook_registrations SET active = FALSE, failure_count = failure_count + 1 WHERE id = $1`,
-      [row.id]
+    await client.query('BEGIN');
+    open = true;
+
+    const { rows } = await client.query<DueWebhookDeliveryRow>(
+      `SELECT d.id, d.webhook_id, d.api_key_id, d.event_type, d.payload, d.attempt,
+              r.url, r.secret_ciphertext, r.failure_count
+       FROM webhook_deliveries d
+       JOIN webhook_registrations r ON r.id = d.webhook_id
+       WHERE d.status = 'pending' AND d.next_attempt_at <= NOW()
+       ORDER BY d.next_attempt_at ASC, d.id ASC
+       FOR UPDATE OF d SKIP LOCKED
+       LIMIT 1`
     );
-    return 'dead_lettered';
-  }
+    const row = rows[0];
+    if (!row) {
+      await client.query('ROLLBACK');
+      open = false;
+      return false;
+    }
 
-  const secret = decryptWebhookSecret(row.secret_ciphertext, deps.encryptionKey);
-  const signature = signPayload(secret, payload);
+    const payload = JSON.stringify(row.payload);
 
-  let lastStatus: number | null = null;
-  let lastError: string | null = null;
+    // Re-validate DNS before delivery to guard against DNS rebinding to private IPs.
+    try {
+      await validateWebhookUrl(row.url, deps.lookup);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      await client.query(
+        `UPDATE webhook_deliveries
+         SET status = 'dead_lettered', http_status = NULL, error = $2,
+             next_attempt_at = NULL, delivered_at = NOW()
+         WHERE id = $1`,
+        [row.id, message]
+      );
+      await client.query(
+        `UPDATE webhook_registrations SET active = FALSE, failure_count = failure_count + 1 WHERE id = $1`,
+        [row.webhook_id]
+      );
+      await client.query('COMMIT');
+      open = false;
+      return true;
+    }
 
-  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    const secret = decryptWebhookSecret(row.secret_ciphertext, deps.encryptionKey);
+    const signature = signPayload(secret, payload);
+
+    let httpStatus: number | null = null;
+    let error: string | null = null;
+    let delivered = false;
     try {
       const response = await fetchFn(row.url, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           'X-Webhook-Signature': signature,
-          'X-Webhook-Event': event.type,
+          'X-Webhook-Event': row.event_type,
         },
         body: payload,
       });
-
       if (response.ok) {
-        await recordDeliveryAttempt(pool, {
-          webhookId: row.id,
-          apiKeyId: row.api_key_id,
-          eventType: event.type,
-          payload,
-          attempt,
-          status: 'delivered',
-          httpStatus: response.status,
-          error: null,
-        });
-        await pool.query(
-          `UPDATE webhook_registrations
-           SET last_delivery_at = NOW(), failure_count = 0
-           WHERE id = $1`,
-          [row.id]
-        );
-        return 'delivered';
+        delivered = true;
+        httpStatus = response.status;
+      } else {
+        httpStatus = response.status;
+        error = `HTTP ${response.status}`;
       }
-
-      lastStatus = response.status;
-      lastError = `HTTP ${response.status}`;
-      await recordDeliveryAttempt(pool, {
-        webhookId: row.id,
-        apiKeyId: row.api_key_id,
-        eventType: event.type,
-        payload,
-        attempt,
-        status: 'failed',
-        httpStatus: response.status,
-        error: lastError,
-      });
     } catch (err) {
-      lastStatus = null;
-      lastError = err instanceof Error ? err.message : String(err);
-      await recordDeliveryAttempt(pool, {
-        webhookId: row.id,
+      error = err instanceof Error ? err.message : String(err);
+    }
+
+    if (delivered) {
+      await client.query(
+        `UPDATE webhook_deliveries
+         SET status = 'delivered', http_status = $2, error = NULL,
+             next_attempt_at = NULL, delivered_at = NOW()
+         WHERE id = $1`,
+        [row.id, httpStatus]
+      );
+      await client.query(
+        `UPDATE webhook_registrations
+         SET last_delivery_at = NOW(), failure_count = 0
+         WHERE id = $1`,
+        [row.webhook_id]
+      );
+      await client.query('COMMIT');
+      open = false;
+      return true;
+    }
+
+    await client.query(
+      `UPDATE webhook_deliveries
+       SET status = 'failed', http_status = $2, error = $3,
+           next_attempt_at = NULL, delivered_at = NOW()
+       WHERE id = $1`,
+      [row.id, httpStatus, error]
+    );
+
+    if (row.attempt < maxRetries) {
+      const delayMs = retryBaseMs * Math.pow(2, row.attempt);
+      await insertPendingDelivery(client as unknown as WebhookQueryable, {
+        webhookId: row.webhook_id,
         apiKeyId: row.api_key_id,
-        eventType: event.type,
+        eventType: row.event_type,
         payload,
-        attempt,
-        status: 'failed',
-        httpStatus: null,
-        error: lastError,
+        attempt: row.attempt + 1,
+        delayMs,
       });
+      await client.query('COMMIT');
+      open = false;
+      return true;
     }
 
-    if (attempt < maxRetries) {
-      await sleep(retryBaseMs * Math.pow(2, attempt));
+    await client.query(
+      `INSERT INTO webhook_deliveries
+         (webhook_id, api_key_id, event_type, payload, attempt, status, http_status, error, next_attempt_at)
+       VALUES ($1, $2, $3, $4::jsonb, $5, 'dead_lettered', $6, $7, NULL)`,
+      [
+        row.webhook_id,
+        row.api_key_id,
+        row.event_type,
+        payload,
+        maxRetries + 1,
+        httpStatus,
+        error,
+      ]
+    );
+    const nextFailures = row.failure_count + 1;
+    const disable = nextFailures >= DEAD_LETTER_THRESHOLD;
+    await client.query(
+      `UPDATE webhook_registrations
+       SET failure_count = $2, active = CASE WHEN $3 THEN FALSE ELSE active END
+       WHERE id = $1`,
+      [row.webhook_id, nextFailures, disable]
+    );
+    if (disable) {
+      log.error({ id: row.webhook_id, failureCount: nextFailures }, 'webhook disabled after repeated failures');
     }
+    await client.query('COMMIT');
+    open = false;
+    return true;
+  } catch (err) {
+    if (open) {
+      try {
+        await client.query('ROLLBACK');
+      } catch {
+        // The connection is already unusable; the pending row stays due.
+      }
+    }
+    throw err;
+  } finally {
+    client.release();
   }
+}
 
-  const nextFailures = row.failure_count + 1;
-  const disable = nextFailures >= DEAD_LETTER_THRESHOLD;
-  await recordDeliveryAttempt(pool, {
-    webhookId: row.id,
-    apiKeyId: row.api_key_id,
-    eventType: event.type,
-    payload,
-    attempt: maxRetries + 1,
-    status: 'dead_lettered',
-    httpStatus: lastStatus,
-    error: lastError,
-  });
-  await pool.query(
-    `UPDATE webhook_registrations
-     SET failure_count = $2, active = CASE WHEN $3 THEN FALSE ELSE active END
-     WHERE id = $1`,
-    [row.id, nextFailures, disable]
-  );
-  if (disable) {
-    log.error({ id: row.id, failureCount: nextFailures }, 'webhook disabled after repeated failures');
+/** Process up to a bounded batch of due persisted webhook attempts. */
+export async function processDueWebhookDeliveries(
+  pool: Pool,
+  deps: WebhookWorkerDeps = {}
+): Promise<number> {
+  const limit = deps.batchSize ?? DEFAULT_RETRY_BATCH_SIZE;
+  let processed = 0;
+  while (processed < limit) {
+    const handled = await processNextDueWebhookDelivery(pool, deps);
+    if (!handled) break;
+    processed++;
   }
-  return 'dead_lettered';
+  return processed;
+}
+
+/** Poll the persisted webhook retry queue until the returned stop function is called. */
+export function startWebhookRetryWorker(
+  pool: Pool,
+  deps: WebhookWorkerDeps = {}
+): () => Promise<void> {
+  const intervalMs = deps.pollIntervalMs ?? DEFAULT_RETRY_POLL_MS;
+  let activeRun: Promise<void> | null = null;
+  const run = (): Promise<void> => {
+    if (activeRun) return activeRun;
+    activeRun = (async () => {
+      try {
+        const count = await processDueWebhookDeliveries(pool, deps);
+        if (count > 0) log.info({ count }, 'processed due webhook deliveries');
+      } catch (err) {
+        log.error(
+          { err: err instanceof Error ? err.message : String(err) },
+          'webhook retry worker cycle failed'
+        );
+      } finally {
+        activeRun = null;
+      }
+    })();
+    return activeRun;
+  };
+  const timer = setInterval(() => {
+    void run();
+  }, intervalMs);
+  timer.unref();
+  void run();
+  return async () => {
+    clearInterval(timer);
+    if (activeRun) await activeRun;
+  };
 }
 
 export async function dispatchWebhookEvent(
   pool: Pick<Pool, 'query'>,
   event: WebhookEvent,
-  deps: WebhookDispatchDeps = {}
+  _deps: WebhookDispatchDeps = {}
 ): Promise<void> {
   const params: unknown[] = [];
   const conditions = ['active = TRUE'];
@@ -592,7 +706,18 @@ export async function dispatchWebhookEvent(
   );
 
   const matching = rows.filter((r) => matchesFilter(r.filter ?? {}, event));
-  await Promise.allSettled(matching.map((r) => deliverToWebhook(pool, r, event, deps)));
+  const payload = JSON.stringify(event);
+  for (const r of matching) {
+    // Queue durably; the worker (or another replica) performs the first attempt.
+    await insertPendingDelivery(pool as unknown as WebhookQueryable, {
+      webhookId: r.id,
+      apiKeyId: r.api_key_id,
+      eventType: event.type,
+      payload,
+      attempt: 0,
+      delayMs: 0,
+    });
+  }
 }
 
 // ─── Authenticated Express router (/webhooks) ─────────────────────────────────

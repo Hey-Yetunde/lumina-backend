@@ -116,10 +116,45 @@ interface WebhookDeliveryRow {
 }
 
 export const DEFAULT_MAX_RETRIES = 5;
+export const DEFAULT_MAX_WEBHOOKS_PER_API_KEY = 25;
+
+function resolveMaxWebhooksPerApiKey(raw?: number): number {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) return Math.floor(raw);
+  const env = process.env['MAX_WEBHOOKS_PER_API_KEY'];
+  if (env) {
+    const parsed = Number.parseInt(env, 10);
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  }
+  return DEFAULT_MAX_WEBHOOKS_PER_API_KEY;
+}
 export const DEFAULT_RETRY_BASE_MS = 1000;
 export const DEFAULT_RETRY_POLL_MS = 1000;
 export const DEFAULT_RETRY_BATCH_SIZE = 10;
 export const DEAD_LETTER_THRESHOLD = 3;
+/**
+ * Exactly the event types the dispatcher can send (#576).
+ *
+ * `dispatchWebhookEvent` is driven from the PostgreSQL notifier, whose payload
+ * carries `kind` as the event type, and the notifier only ever emits `ledger`
+ * and `events`. Publishing this list from the same module keeps the catalogue
+ * honest: adding a notifier kind without extending this array leaves the new
+ * type undiscoverable, and a filter naming a type that is absent from here is
+ * rejected outright rather than silently matching nothing.
+ */
+export interface WebhookEventType {
+  type: string;
+  description: string;
+}
+export const WEBHOOK_EVENT_TYPES: readonly WebhookEventType[] = [
+  {
+    type: 'ledger',
+    description: 'A ledger was indexed. The payload carries the ledger summary the notifier published.',
+  },
+  {
+    type: 'events',
+    description: 'Contract events emitted in an indexed ledger. The payload carries the decoded event batch.',
+  },
+];
 
 export type DnsLookupFn = (hostname: string) => Promise<Array<{ address: string; family: number }>>;
 
@@ -288,6 +323,11 @@ export function signPayload(secret: string, payload: string): string {
   return createHmac('sha256', secret).update(payload).digest('hex');
 }
 
+/** Signs the delivery timestamp and body for replay-resistant verification. */
+export function signTimestampedPayload(secret: string, timestamp: string, payload: string): string {
+  return createHmac('sha256', secret).update(`${timestamp}.${payload}`).digest('hex');
+}
+
 function matchesFilter(filter: WebhookFilter, event: WebhookEvent): boolean {
   if (filter.eventTypes && filter.eventTypes.length > 0) {
     if (!filter.eventTypes.includes(event.type)) return false;
@@ -336,14 +376,34 @@ export async function registerWebhook(
     network?: string;
     filter?: WebhookFilter;
   },
-  deps: { lookup?: DnsLookupFn; encryptionKey?: string } = {}
+  deps: { lookup?: DnsLookupFn; encryptionKey?: string; maxWebhooksPerApiKey?: number } = {}
 ): Promise<CreatedWebhookRegistration> {
+  const maxWebhooksPerApiKey = resolveMaxWebhooksPerApiKey(deps.maxWebhooksPerApiKey);
+  const { rows: countRows } = await pool.query(
+    `SELECT COUNT(*)::int AS count FROM webhook_registrations WHERE api_key_id = $1`,
+    [input.apiKeyId]
+  );
+  const rawCount = (countRows[0] as Record<string, unknown> | undefined)?.count;
+  const currentCount =
+    typeof rawCount === 'number'
+      ? rawCount
+      : typeof rawCount === 'string'
+        ? Number.parseInt(rawCount, 10)
+        : countRows.length;
+  if (currentCount >= maxWebhooksPerApiKey) {
+    throw new WebhookValidationError(
+      `Webhook limit reached for this API key (max ${maxWebhooksPerApiKey}). Delete an existing webhook before registering a new one.`,
+      409
+    );
+  }
+
   const validatedUrl = await validateWebhookUrl(input.url, deps.lookup);
   const plaintextSecret = input.secret?.trim() || randomBytes(32).toString('hex');
   const secretCiphertext = encryptWebhookSecret(plaintextSecret, deps.encryptionKey);
   const id = randomUUID();
   const network = (input.network ?? 'mainnet').toLowerCase();
   const filter = input.filter ?? {};
+  validateWebhookFilter(filter);
 
   const { rows } = await pool.query<WebhookRegistrationRow>(
     `INSERT INTO webhook_registrations (id, api_key_id, network, url, secret_ciphertext, filter)
@@ -739,6 +799,9 @@ export function createWebhooksRouter(pool: Pool): Router {
     return caller.keyId;
   }
 
+  router.get('/event-types', async (_req, res) => {
+    res.json({ eventTypes: WEBHOOK_EVENT_TYPES });
+  });
   router.get('/', async (_req, res) => {
     const apiKeyId = requireApiKeyId(res);
     if (apiKeyId === null) return;
@@ -799,6 +862,55 @@ export function createWebhooksRouter(pool: Pool): Router {
     }
   });
 
+  router.patch('/:id', async (req, res) => {
+    const apiKeyId = requireApiKeyId(res);
+    if (apiKeyId === null) return;
+    const body = (req.body ?? {}) as { url?: string; active?: boolean; filter?: WebhookFilter };
+    if (body.active !== undefined && typeof body.active !== 'boolean') {
+      res.status(400).json({ error: 'active must be a boolean' });
+      return;
+    }
+    if (body.url !== undefined && (typeof body.url !== 'string' || !body.url.trim())) {
+      res.status(400).json({ error: 'url must be a non-empty string when provided' });
+      return;
+    }
+    try {
+      const webhook = await updateWebhook(pool, {
+        apiKeyId, id: req.params.id, url: body.url, active: body.active, filter: body.filter,
+      });
+      if (!webhook) { res.status(404).json({ error: 'Webhook not found' }); return; }
+      res.json({ webhook });
+    } catch (err) {
+      if (err instanceof WebhookValidationError) { res.status(err.status).json({ error: err.message }); return; }
+      log.error({ err: err instanceof Error ? err.message : err }, 'failed to update webhook');
+      res.status(500).json({ error: 'Failed to update webhook' });
+    }
+  });
+  router.post('/:id/test', async (req, res) => {
+    const apiKeyId = requireApiKeyId(res);
+    if (apiKeyId === null) return;
+    try {
+      const result = await sendTestWebhook(pool, { apiKeyId, id: req.params.id });
+      if (!result) { res.status(404).json({ error: 'Webhook not found' }); return; }
+      res.json({ test: result });
+    } catch (err) {
+      if (err instanceof WebhookValidationError) { res.status(err.status).json({ error: err.message }); return; }
+      log.error({ err: err instanceof Error ? err.message : err }, 'failed to send webhook test');
+      res.status(500).json({ error: 'Failed to send webhook test' });
+    }
+  });
+  router.post('/:id/rotate', async (req, res) => {
+    const apiKeyId = requireApiKeyId(res);
+    if (apiKeyId === null) return;
+    try {
+      const rotated = await rotateWebhookSecret(pool, { apiKeyId, id: req.params.id });
+      if (!rotated) { res.status(404).json({ error: 'Webhook not found' }); return; }
+      res.json({ webhook: rotated.webhook, secret: rotated.secret });
+    } catch (err) {
+      log.error({ err: err instanceof Error ? err.message : err }, 'failed to rotate webhook secret');
+      res.status(500).json({ error: 'Failed to rotate webhook secret' });
+    }
+  });
   router.get('/deliveries', async (req, res) => {
     const apiKeyId = requireApiKeyId(res);
     if (apiKeyId === null) return;
